@@ -1,0 +1,159 @@
+name: Build Custom Stdio FFplay (HWAccel + Video)
+
+on:
+  workflow_dispatch: # 允许在 GitHub 网页端手动一键触发
+
+jobs:
+  # ==========================================
+  # 任务 1：云端编译 Windows 版 (D3D11VA/DXVA2 硬解)
+  # ==========================================
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0} # 使用 MSYS2 MinGW64 环境进行零配置编译
+    steps:
+      - name: 初始化 MSYS2 编译环境与极简 SDL2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git make pkg-config nasm yasm
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-SDL2
+
+      - name: 拉取 FFmpeg 7.1 源码
+        run: git clone --depth 1 --branch n7.1 https://ffmpeg.org ffmpeg
+
+      - name: 自动改造 ffplay.c (屏蔽 SDL 按键 + 注入 Stdin/Stdout 控制)
+        working-directory: ./ffmpeg
+        run: |
+          python3 -c '
+          with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
+              code = f.read()
+
+          # 1. 屏蔽 SDL 键盘与鼠标快捷键，将控制权完全交给 Stdin
+          code = code.replace("case SDL_KEYDOWN:", "case SDL_USEREVENT + 101:")
+          code = code.replace("case SDL_MOUSEBUTTONDOWN:", "case SDL_USEREVENT + 102:")
+
+          # 2. 注入 Stdin 指令监听线程 (pause / seek / vol / quit)
+          stdin_thread = """
+          static int stdin_ctrl_thread(void *arg) {
+              VideoState *is = (VideoState *)arg;
+              char buf[256];
+              setvbuf(stdout, NULL, _IONBF, 0);
+              while (fgets(buf, sizeof(buf), stdin)) {
+                  if (strncmp(buf, "pause", 5) == 0) toggle_pause(is);
+                  else if (strncmp(buf, "seek ", 5) == 0) stream_seek(is, (int64_t)(atof(buf + 5) * AV_TIME_BASE), 0, 0);
+                  else if (strncmp(buf, "vol ", 4) == 0) is->audio_volume = av_clip(atoi(buf + 4) * SDL_MIX_MAXVOLUME / 100, 0, SDL_MIX_MAXVOLUME);
+                  else if (strncmp(buf, "quit", 4) == 0) { do_exit(is); break; }
+              }
+              return 0;
+          }
+          """
+          code = code.replace("static int read_thread(void *arg)", stdin_thread + "\nstatic int read_thread(void *arg)")
+          code = code.replace("is->read_tid     = SDL_CreateThread(read_thread, \"read_thread\", is);",
+                              "is->read_tid = SDL_CreateThread(read_thread, \"read_thread\", is); SDL_CreateThread(stdin_ctrl_thread, \"stdin_ctrl\", is);")
+
+          # 3. 定时向 Stdout 输出 JSON 播放进度 (用于歌词/进度条同步)
+          code = code.replace("if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)",
+                              "static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf(\"{\\\"time\\\":%.2f}\\n\", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)")
+
+          with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
+              f.write(code)
+          '
+
+      - name: 裁剪配置并静态编译 Windows ffplay.exe
+        working-directory: ./ffmpeg
+        run: |
+          ./configure \
+            --prefix=$PWD/dist \
+            --enable-static --disable-shared \
+            --extra-ldflags="-static" \
+            --disable-everything --disable-doc --disable-debug --disable-autodetect \
+            --disable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
+            --enable-protocol=file,pipe,http,https,tls \
+            --enable-demuxer=mov,matroska,mpegts,flv,mp3,flac,aac,ogg,wav \
+            --enable-parser=h264,hevc,av1,vp9,aac,mpegaudio,flac \
+            --enable-decoder=h264,hevc,av1,vp9,aac,mp3,flac,vorbis,pcm_s16le \
+            --enable-filter=scale,format,aresample,volume,atrim \
+            --enable-d3d11va --enable-dxva2 \
+            --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,vp9_d3d11va \
+            --enable-hwaccel=h264_dxva2,hevc_dxva2,av1_dxva2,vp9_dxva2
+          make -j$(nproc)
+          make install
+          strip dist/bin/ffplay.exe
+
+      - name: 打包上传 Windows 成品
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffplay-stdio-windows-x64
+          path: ffmpeg/dist/bin/ffplay.exe
+
+  # ==========================================
+  # 任务 2：云端编译 macOS 版 (VideoToolbox 硬解)
+  # ==========================================
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: 安装依赖 (nasm, pkg-config, sdl2)
+        run: brew install nasm pkg-config sdl2
+
+      - name: 拉取 FFmpeg 7.1 源码
+        run: git clone --depth 1 --branch n7.1 https://ffmpeg.org ffmpeg
+
+      - name: 自动改造 ffplay.c
+        working-directory: ./ffmpeg
+        run: |
+          python3 -c '
+          with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
+              code = f.read()
+          code = code.replace("case SDL_KEYDOWN:", "case SDL_USEREVENT + 101:")
+          code = code.replace("case SDL_MOUSEBUTTONDOWN:", "case SDL_USEREVENT + 102:")
+          stdin_thread = """
+          static int stdin_ctrl_thread(void *arg) {
+              VideoState *is = (VideoState *)arg;
+              char buf[256];
+              setvbuf(stdout, NULL, _IONBF, 0);
+              while (fgets(buf, sizeof(buf), stdin)) {
+                  if (strncmp(buf, "pause", 5) == 0) toggle_pause(is);
+                  else if (strncmp(buf, "seek ", 5) == 0) stream_seek(is, (int64_t)(atof(buf + 5) * AV_TIME_BASE), 0, 0);
+                  else if (strncmp(buf, "vol ", 4) == 0) is->audio_volume = av_clip(atoi(buf + 4) * SDL_MIX_MAXVOLUME / 100, 0, SDL_MIX_MAXVOLUME);
+                  else if (strncmp(buf, "quit", 4) == 0) { do_exit(is); break; }
+              }
+              return 0;
+          }
+          """
+          code = code.replace("static int read_thread(void *arg)", stdin_thread + "\nstatic int read_thread(void *arg)")
+          code = code.replace("is->read_tid     = SDL_CreateThread(read_thread, \"read_thread\", is);",
+                              "is->read_tid = SDL_CreateThread(read_thread, \"read_thread\", is); SDL_CreateThread(stdin_ctrl_thread, \"stdin_ctrl\", is);")
+          code = code.replace("if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)",
+                              "static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf(\"{\\\"time\\\":%.2f}\\n\", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)")
+          with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
+              f.write(code)
+          '
+
+      - name: 裁剪配置并编译 macOS ffplay
+        working-directory: ./ffmpeg
+        run: |
+          ./configure \
+            --prefix=$PWD/dist \
+            --disable-everything --disable-doc --disable-debug \
+            --disable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
+            --enable-protocol=file,pipe,http,https,securetransport \
+            --enable-demuxer=mov,matroska,mpegts,flv,mp3,flac,aac,ogg,wav \
+            --enable-parser=h264,hevc,av1,vp9,aac,mpegaudio,flac \
+            --enable-decoder=h264,hevc,av1,vp9,aac,mp3,flac,vorbis,pcm_s16le \
+            --enable-filter=scale,format,aresample,volume,atrim \
+            --enable-videotoolbox \
+            --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,vp9_videotoolbox,av1_videotoolbox
+          make -j$(sysctl -n hw.ncpu)
+          make install
+          strip dist/bin/ffplay
+
+      - name: 打包上传 macOS 成品
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffplay-stdio-macos-arm64
+          path: ffmpeg/dist/bin/ffplay
